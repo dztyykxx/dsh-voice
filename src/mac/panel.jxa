@@ -4,7 +4,7 @@ ObjC.import('stdlib')
 const app = $.NSApplication.sharedApplication
 app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
 const frame = $.NSScreen.mainScreen.visibleFrame
-const width = 440, height = 100
+const width = 440, height = 130
 const rect = $.NSMakeRect(frame.origin.x + (frame.size.width - width) / 2, frame.origin.y + 42, width, height)
 const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer(
   rect, $.NSWindowStyleMaskNonactivatingPanel, $.NSBackingStoreBuffered, false)
@@ -33,6 +33,9 @@ function label(x, y, w, h, size, tint) {
 }
 const status = label(18, 58, 134, 21, 13, color(0.43, 0.92, 0.76))
 const caption = label(18, 17, width - 36, 25, 15, $.NSColor.whiteColor)
+const elapsed = label(325, 96, 95, 19, 13, color(0.78, 0.81, 0.87))
+elapsed.alignment = $.NSTextAlignmentRight
+const start = Date.now()
 const stdin = $.NSFileHandle.fileHandleWithStandardInput
 const stdout = $.NSFileHandle.fileHandleWithStandardOutput
 function send(action) {
@@ -52,7 +55,11 @@ function readUpdates() {
     const data = $.NSData.alloc.initWithBase64EncodedStringOptions($(line), 0)
     const value = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)))
     status.stringValue = '●  ' + value.state
+    // 首次连接还没有客户端订阅，只有 Host 直接处理的挂断按钮可用。
+    mute.enabled = cancelTask.enabled = conversation.enabled = value.connected
     caption.stringValue = value.caption
+    conversation.title = '↗  ' + value.title
+    conversation.toolTip = '返回对话 · ' + value.title
     mute.title = value.muted ? '取消静音' : '静音'
   }
   stdin.waitForDataInBackgroundAndNotify
@@ -61,8 +68,20 @@ ObjC.registerSubclass({
   name: 'DSHVoiceControls', superclass: 'NSObject',
   methods: {
     'receive:': { types: ['void', ['id']], implementation: readUpdates },
+    'tick:': { types: ['void', ['id']], implementation: function() {
+      // 在 AppKit 主循环计时，切到别的应用时不依赖浏览器后台定时器。
+      if (!panel.isVisible) return $.exit(0)
+      const seconds = Math.floor((Date.now() - start) / 1000)
+      elapsed.stringValue = Math.floor(seconds / 60) + ':' + ('0' + seconds % 60).slice(-2)
+      send('alive')
+    } },
     'press:': { types: ['void', ['id']], implementation: function(sender) {
-      send(['mute', 'cancel', 'hangup'][sender.tag])
+      send(['mute', 'cancel', 'hangup', 'return'][sender.tag])
+      // 只有用户主动点对话名时才切回 DSH，静音和挂断都不抢焦点。
+      if (Number(sender.tag) === 3) {
+        const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier('com.deepseek.dsh')
+        if (apps.count) apps.firstObject.activateWithOptions($.NSApplicationActivateIgnoringOtherApps)
+      }
     } },
   },
 })
@@ -78,13 +97,30 @@ function button(title, x, w, tag) {
 }
 root.appearance = $.NSAppearance.appearanceNamed($.NSAppearanceNameDarkAqua)
 const mute = button('静音', 155, 84, 0)
-button('停止任务', 247, 92, 1)
-button('挂断', 347, 77, 2)
+const cancelTask = button('停止任务', 247, 92, 1)
+const hangup = button('挂断', 347, 77, 2)
+hangup.bordered = false
+hangup.frame = $.NSMakeRect(347, 55, 77, 24)
+hangup.wantsLayer = true
+hangup.layer.cornerRadius = 6
+hangup.layer.backgroundColor = color(0.82, 0.16, 0.22).CGColor
+hangup.font = $.NSFont.boldSystemFontOfSize(12)
+const conversation = button('↗  返回对话', 18, 300, 3)
+conversation.frame = $.NSMakeRect(18, 92, 300, 26)
+conversation.bordered = false
+conversation.alignment = $.NSTextAlignmentLeft
+conversation.font = $.NSFont.boldSystemFontOfSize(13)
+conversation.cell.lineBreakMode = $.NSLineBreakByTruncatingTail
+mute.enabled = cancelTask.enabled = conversation.enabled = false
+elapsed.stringValue = '0:00'
 status.stringValue = '●  语音通话'
 caption.stringValue = '正在连接麦克风…'
 $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(
   buttons, 'receive:', $.NSFileHandleDataAvailableNotification, stdin)
 stdin.waitForDataInBackgroundAndNotify
 panel.orderFrontRegardless
+if (!panel.isVisible) $.exit(1)
+const timer = $.NSTimer.timerWithTimeIntervalTargetSelectorUserInfoRepeats(1, buttons, 'tick:', null, true)
+$.NSRunLoop.mainRunLoop.addTimerForMode(timer, $.NSRunLoopCommonModes)
 send('ready')
 app.run

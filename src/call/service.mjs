@@ -80,6 +80,21 @@ export function createCallService(options) {
     call.stream?.end()
   }
 
+  function panelAction(call, action) {
+    if (live !== call) return
+    // 挂断不能依赖页面收到事件后再发 HTTP，切页或渲染进程卡顿时也要直接停掉上游。
+    if (action === 'unavailable') {
+      trace('panel-unavailable')
+      send(call, { type: 'error', message: '桌面通话窗已断开，语音已停止' })
+      return close(call)
+    }
+    send(call, { type: 'panel', action })
+    if (action === 'hangup') {
+      trace('panel-hangup')
+      close(call)
+    }
+  }
+
   // 一次操作可能要多次调用模型和工具。只读最终步骤的可见文字，绝不读推理或工具结果。
   function onSessionEvent(sessionId, { type, data }) {
     const call = live
@@ -119,7 +134,7 @@ export function createCallService(options) {
   }
 
   async function open(req, res) {
-    const { sessionId } = JSON.parse((await readBody(req)).toString() || '{}')
+    const { sessionId, title } = JSON.parse((await readBody(req)).toString() || '{}')
     if (typeof sessionId !== 'string' || !sessionId.trim()) return json(res, 400, { error: 'missing-session' })
     const config = await credentials()
     if (live) return json(res, 409, { error: 'busy', hint: '已有通话，请先挂断' })
@@ -144,14 +159,34 @@ export function createCallService(options) {
     })
     live = call
     trace('call-start')
+    res.once('close', () => { if (!res.writableEnded) close(call) })
+    try {
+      // 旧配置即使保存过 floating=false，也不能在没有桌面挂断入口时开始计费。
+      call.panel = options.openPanel(action => {
+        if (call !== live) return
+        panelAction(call, action)
+        // ASR 握手期间还没有 SSE，直接答复开麦请求，以免等到网络超时或误报密钥错误。
+        if (res.writableEnded || res.destroyed) return
+        if (action === 'hangup') json(res, 409, { error: 'hangup' })
+        if (action === 'unavailable') json(res, 503, { error: 'panel-unavailable', hint: '桌面通话窗已断开，语音已停止' })
+      }, trace)
+      await call.panel.ready
+      if (live !== call || res.destroyed) throw new Error('call closed')
+      call.panel.update({ seq: 0, title, state: '连接中', caption: '正在连接语音服务…' })
+    } catch {
+      if (live === call) panelAction(call, 'unavailable')
+      if (res.destroyed || res.writableEnded) return
+      return json(res, 503, { error: 'panel-unavailable', hint: '无法显示桌面通话窗，请在 macOS 上重试' })
+    }
     try {
       await call.asr.open()
       if (res.destroyed || call !== live) throw new Error('连接已关闭')
       trace('asr-open', { ms: Date.now() - call.started })
       // 开麦中途关闭窗口时客户端可能来不及订阅 SSE，不能一直占用单通话名额。
       call.timeout = setTimeout(() => close(call), 15000)
-      json(res, 200, { id: call.id, sampleRate: 16000, floating: !!config.floating && process.platform === 'darwin' })
+      json(res, 200, { id: call.id, sampleRate: 16000, floating: true })
     } catch {
+      if (res.destroyed || res.writableEnded) return close(call)
       trace('asr-open-failed')
       close(call)
       json(res, 502, { error: 'asr-open-failed', hint: '豆包 ASR 建连失败，请检查网络和凭据' })
@@ -217,7 +252,7 @@ export function createCallService(options) {
     try {
       const path = new URL(req.url, 'http://localhost').pathname.slice(ROUTE_PREFIX.length)
       const post = req.method === 'POST'
-      if (path === '/health') return json(res, 200, { ok: true, calls: live ? 1 : 0, configured: !!(await credentials()) })
+      if (path === '/health') return json(res, 200, { ok: true, panelRequired: true, calls: live ? 1 : 0, configured: !!(await credentials()) })
       if (path === '/settings') {
         // 只接受由 DSH 认证的本机 owner。客户端不提供任意 URL 或凭据记录名。
         if (peer?.principal?.kind !== 'owner') return json(res, 403, { error: 'owner-only' })
@@ -249,11 +284,6 @@ export function createCallService(options) {
         res.write(': connected\n\n')
         res.once('close', () => close(call))
         trace('sse-open')
-        if (call.config.floating) {
-          try {
-            call.panel = options.openPanel?.(action => send(call, { type: 'panel', action }), trace)
-          } catch { trace('panel-unavailable') }
-        }
         return
       }
       if (call && post && path === `/call/${call.id}/panel`) {

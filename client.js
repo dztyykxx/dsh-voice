@@ -33,19 +33,25 @@ window.__ModuleLoader__.load({
       if (call.id) void post('/diag', { ...entry, callId: call.id }).catch(() => {})
     }
 
-    async function openCall(sessionId) {
+    async function openCall(sessionId, title, signal) {
       // 0.3 Desktop 通过同源路径自动携带 Host 身份；仅旧版回退到注入的端口。
       const injected = globalThis.__DSH_VOICE_ORIGIN__?.replace(/\/$/, '')
       for (const candidate of new Set(['', injected])) {
         if (candidate === undefined) continue
         base = candidate
+        let health
         try {
-          const health = await fetch(url('/health'), { signal: AbortSignal.timeout(3000) })
-          trace('host-probe', { status: health.status })
-          if (!health.ok || !(await health.json()).ok) continue
+          const response = await fetch(url('/health'), { signal: AbortSignal.timeout(3000) })
+          trace('host-probe', { status: response.status })
+          if (!response.ok) continue
+          health = await response.json()
         } catch { continue }
-        const response = await post('/call', { sessionId })
+        if (!health?.ok) continue
+        // 开发链接可能只热更新页面，旧 Host 允许隐藏浮窗，不能用它做后台通话。
+        if (!health.panelRequired) throw new Error('请完全退出并重启 DSH，加载支持常驻通话窗的语音服务')
+        const response = await post('/call', { sessionId, title }, signal)
         const body = await response.json()
+        if (body.error === 'hangup') return null
         if (!response.ok || !body.id) throw new Error(body.hint || '建连失败 HTTP ' + response.status)
         return body
       }
@@ -68,9 +74,10 @@ window.__ModuleLoader__.load({
         Object.assign(this, patch)
         this.version++
         for (const notify of this.listeners) notify()
-        if (!this.id || !this.floating || !this.audioContext) return
+        if (!this.id || !this.audioContext) return
         // 电平每秒刷新数十次，只有字幕或控制状态变化时才同步给原生浮窗。
         const snapshot = {
+          title: this.title,
           state: this.awaitingUser ? '等待确认' : this.muted ? '已静音' : STATE_LABEL[this.state],
           caption: captionFor(this).replace(/\s+/g, ' ').slice(0, 120),
           muted: this.muted,
@@ -85,13 +92,26 @@ window.__ModuleLoader__.load({
       get elapsedSeconds() { return this.startedAt ? Math.floor((Date.now() - this.startedAt) / 1000) : 0 }
 
       async start(sessionId) {
+        if (this.state === 'error') this.stop()
         if (this.active) return
         const generation = ++this.generation
         this.set({ sessionId, state: 'connecting', error: '', said: '', partial: '', reply: '', notice: '' })
         try {
           const session = this.sessions.binding(sessionId)?.session
-          if (!session || session.getSnapshot().subagent) throw new Error('请在主对话中开麦')
+          if (!session || session.getSnapshot().subagent || session.getSnapshot().removed) throw new Error('请在主对话中开麦')
           this.session = session
+          // 主界面只暂存最近浏览的会话。由通话自己持有连接，连续切页也不会丢失原对象。
+          this.reference = this.sessions.retain(sessionId, { source: 'dsh-voice' })
+          const list = this.sessions.list
+          const syncSession = () => {
+            if (this.session !== session || !this.currentSession()) return
+            const title = list.getSnapshot().byId[sessionId]?.title?.trim() || '未命名对话'
+            if (title !== this.title) this.set({ title })
+          }
+          this.unwatchSession = session.subscribe(syncSession)
+          this.unwatchList = list.subscribe(syncSession)
+          syncSession()
+          if (generation !== this.generation) return
           this.awaitingUser = false
           this.sentChunks = 0
           this.pending = new Int16Array()
@@ -100,11 +120,15 @@ window.__ModuleLoader__.load({
           this.input = new AbortController()
           this.commands = 0
           trace('connecting')
-          const { id, floating } = await openCall(sessionId)
+          const opened = await openCall(sessionId, this.title, this.input.signal)
+          if (!opened) {
+            if (generation === this.generation) this.stop()
+            return
+          }
+          const { id } = opened
           // 建连或权限弹窗期间也能挂断，迟到的结果不能复活旧通话。
           if (generation !== this.generation) return void post('/call/' + id + '/end', {}).catch(() => {})
           this.id = id
-          this.floating = floating
           this.panelSeq = 0
           this.panelSnapshot = null
           this.startedAt = Date.now()
@@ -173,6 +197,10 @@ window.__ModuleLoader__.load({
       receive(event) {
         if (event.type === 'panel') {
           if (event.action === 'hangup') return this.stop()
+          if (event.action === 'return' && this.currentSession()) {
+            this.openSession(this.sessionId)
+            return
+          }
           if (event.action === 'mute') return this.toggleMute()
           if (event.action === 'cancel' && this.audioContext && this.state !== 'connecting') return void this.cancel()
           return
@@ -414,6 +442,9 @@ window.__ModuleLoader__.load({
 
       stop(error = '') {
         this.generation++
+        this.unwatchSession?.()
+        this.unwatchList?.()
+        this.unwatchSession = this.unwatchList = null
         this.unwatch?.()
         this.unwatch = null
         this.awaitingUser = false
@@ -433,6 +464,8 @@ window.__ModuleLoader__.load({
         void this.audioContext?.close().catch(() => {})
         this.audioContext = null
         this.session = null
+        this.reference?.release()
+        this.reference = null
         this.set({ state: error ? 'error' : 'idle', error, level: 0, muted: false, startedAt: 0,
           partial: '', said: '', reply: '', notice: '', sessionId: error ? this.sessionId : null })
       }
@@ -594,17 +627,14 @@ window.__ModuleLoader__.load({
 
     function PhoneButton({ sessionId }) {
       useCall()
-      // 卸载后不允许隐藏的麦克风继续向旧会话发指令。切走不取消 DSH 已在执行的任务。
-      React.useEffect(() => () => {
-        if (call.sessionId === sessionId) call.stop()
-      }, [sessionId])
       const live = call.active && call.sessionId === sessionId
-      const label = live ? '结束语音通话' : '开始语音通话'
+      const elsewhere = call.active && !live && call.state !== 'error'
+      const label = elsewhere ? '返回语音对话 · ' + call.title : live ? '结束语音通话' : '开始语音通话'
       return h('button', {
         type: 'button', title: label, 'aria-label': label,
-        disabled: !sessionId || (call.active && !live),
+        disabled: !sessionId,
         style: live ? { ...styles.phone, ...styles.phoneLive } : styles.phone,
-        onClick: () => live ? call.stop() : void call.start(sessionId),
+        onClick: () => elsewhere ? call.openSession(call.sessionId) : live ? call.stop() : void call.start(sessionId),
       }, h(PhoneIcon, { live }))
     }
 
@@ -686,7 +716,7 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({
               asrKey: form.asrKey.trim(), ttsKey: form.shared ? '' : form.ttsKey.trim(),
               removeAsr: form.removeAsr, removeTts: form.removeTts,
-              shared: form.shared, speaker: form.speaker.trim(), speed: form.speed, floating: form.floating,
+              shared: form.shared, speaker: form.speaker.trim(), speed: form.speed,
             }),
           })
           if (response.status === 400) return setMessage('请检查密钥和音色 ID，不能包含空格或中文。')
@@ -723,7 +753,7 @@ window.__ModuleLoader__.load({
       return h('div', { style: { width: '100%', height: '100%', overflow: 'auto', color: 'inherit' } },
         h('form', { onSubmit: save, style: { margin: '0 auto', maxWidth: 630, padding: '48px 28px 80px' } },
           h('h1', { style: { fontSize: 25, fontWeight: 600, margin: '0 0 8px' } }, '语音设置'),
-          h('p', { style: { ...note, marginBottom: 24 } }, '回复模型和思考强度跟随当前对话。豆包负责识别和朗读，设置在下次开麦时生效。'),
+          h('p', { style: { ...note, marginBottom: 24 } }, '回复模型和思考强度跟随开麦时的对话。豆包负责识别和朗读，设置在下次开麦时生效。'),
           !form ? h('p', null, message || '正在读取设置…') :
           h('fieldset', { disabled: busy || !form.writable, style: { border: 0, margin: 0, padding: 0, minWidth: 0 } },
             section('豆包语音 · API Key',
@@ -742,8 +772,9 @@ window.__ModuleLoader__.load({
                 placeholder: '填写支持双向流式合成的音色 ID', onChange: e => edit({ speaker: e.target.value }) }),
               h('label', { style: field }, '语速  ' + (form.speed > 0 ? '+' : '') + form.speed + '%',
                 h('input', { type: 'range', min: -30, max: 30, step: 5, value: form.speed, onChange: e => edit({ speed: Number(e.target.value) }) }))),
-            form.mac && section('桌面通话窗', check('floating', '通话时显示在其他应用上方'),
-              h('p', { style: note }, '浮窗显示实时字幕，可拖动、静音、停止任务或挂断。共享屏幕时请留意字幕内容。')),
+            section('桌面通话窗', h('p', { style: note }, form.mac
+              ? '通话时浮窗始终开启。切换对话后语音仍发给原对话，点浮窗标题可返回。静音仍可能计费，用完请点「挂断」。'
+              : '语音通话需要 macOS 桌面浮窗。')),
             h('div', { style: row },
               h('button', { type: 'submit', style: { border: 0, borderRadius: 10, background: '#2563eb', color: 'white',
                 fontSize: 14, fontWeight: 500, padding: '10px 20px', cursor: 'pointer' } }, busy ? '保存中…' : '保存设置'),
@@ -754,6 +785,7 @@ window.__ModuleLoader__.load({
       inject: ['slots', 'sessions'],
       apply(ctx) {
         call.sessions = ctx.sessions
+        call.openSession = id => ctx.get('uiWorkspace').openSession(id)
         call.pendingInteractions = ctx.get?.('uiSession')?.pendingInteractions
         trace('loaded')
         globalThis.__DSH_VOICE__ = {

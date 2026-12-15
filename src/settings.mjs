@@ -12,18 +12,17 @@ export function voiceSettings(store, env) {
     const ttsKey = shared ? asrKey : value.ttsKey || env.DOUBAO_TTS_API_KEY?.trim() || fallback
     const speaker = value.speaker || env.DOUBAO_SPEAKER || defaults.speaker
     const speed = value.speed ?? 0
-    const floating = value.floating ?? true
     const ready = Boolean(asrKey && ttsKey)
     return {
       // 明确列出允许展示的字段，防止将来扩展记录时意外回传明文。
       view: {
-        shared, speaker, speed, floating, ready, mac: process.platform === 'darwin',
+        shared, speaker, speed, ready, mac: process.platform === 'darwin',
         asrSet: !!asrKey, ttsSet: !!ttsKey, asrSaved: !!value.asrKey, ttsSaved: !!value.ttsKey,
         writable: !!store()?.modifyRecord,
       },
       config: ready ? {
         ...callCredentials({ ...env, DOUBAO_API_KEY: asrKey }),
-        asrKey, ttsKey, speaker, speed, floating,
+        asrKey, ttsKey, speaker, speed,
       } : null,
     }
   }
@@ -36,8 +35,8 @@ export function voiceSettings(store, env) {
   async function save(input) {
     const db = store()
     if (!db?.modifyRecord) throw new Error('credentials-unavailable')
-    const { shared, speaker, speed, floating } = input
-    if (typeof shared !== 'boolean' || typeof floating !== 'boolean' ||
+    const { shared, speaker, speed } = input
+    if (typeof shared !== 'boolean' ||
         typeof speaker !== 'string' || !/^[a-zA-Z0-9_-]{3,120}$/.test(speaker) ||
         !Number.isInteger(speed) || speed < -30 || speed > 30) throw new RangeError('invalid-settings')
     for (const field of ['asrKey', 'ttsKey']) {
@@ -48,7 +47,7 @@ export function voiceSettings(store, env) {
       // 空输入表示保留，只有勾选移除才清空。切换共用模式不会销毁单独保存的 TTS Key。
       const asrKey = input.removeAsr ? '' : input.asrKey || old.asrKey || ''
       const ttsKey = input.removeTts ? '' : input.ttsKey || old.ttsKey || ''
-      return { kind: 'grant', payload: { asrKey, ttsKey, shared, speaker, speed, floating } }
+      return { kind: 'grant', payload: { asrKey, ttsKey, shared, speaker, speed } }
     })
     return (await read()).view
   }

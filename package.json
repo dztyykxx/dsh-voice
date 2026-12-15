@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-voice",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "Real-time voice conversation plugin for DeepSeek Harness: Doubao streaming ASR/TTS with barge-in.",

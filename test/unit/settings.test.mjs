@@ -10,6 +10,7 @@ test('设置限制为本机 owner，密钥不返回、不进日志，ASR/TTS 使
   const settings = voiceSettings(() => store, {})
   const service = createCallService({
     settings, credentials: async () => (await settings.read()).config,
+    openPanel: () => ({ ready: Promise.resolve(), update() {}, close() {} }),
     createAsr(options) { recognition = options; return { open() {}, close() {} } },
     tts: async options => { speech = options; return { wav: Buffer.from('wav') } },
   })
@@ -25,6 +26,7 @@ test('设置限制为本机 owner，密钥不返回、不进日志，ASR/TTS 使
   assert.equal(record, undefined)
   const view = await (await request('settings', form)).json()
   assert.ok(view.ready)
+  assert.equal('floating' in record.payload, false)
   const { id } = await (await request('call', { sessionId: 'demo' })).json()
   await request('say', { callId: id, text: '只作验证' })
   assert.equal(recognition.apiKey, form.asrKey)

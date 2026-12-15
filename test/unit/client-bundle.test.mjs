@@ -6,15 +6,20 @@ import { setImmediate as tick } from 'node:timers/promises'
 const source = readFileSync(new URL('../../client.js', import.meta.url), 'utf8')
 
 // 在隔离的对象里运行原始客户端，所有依赖都在本文件替换，不打开麦克风或调用 DSH。
-function fixture() {
+function fixture({ panelRequired = true } = {}) {
   const pending = new Map()
   let update
   const actions = []
   const playback = []
   const slots = {}
   const panel = []
+  const lifecycle = []
+  const listeners = new Set()
+  const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn) }
+  const byId = { A: { title: '测试对话' } }
   const state = { running: false, subagent: null }
   const session = {
+    subscribe,
     getSnapshot: () => state,
     prompt: async (content, mode) => { actions.push([mode, content[0].text]); return { ok: true } },
     cancel: async () => { actions.push(['cancel']); return { ok: true } },
@@ -47,12 +52,13 @@ function fixture() {
     __ModuleLoader__: { load(value) { registered = value } },
     AudioContext,
     navigator: { mediaDevices: { getUserMedia: async () => ({
-      getTracks: () => [], getAudioTracks: () => [{}],
+      getTracks: () => [{ stop: () => lifecycle.push('mic-stop') }], getAudioTracks: () => [{}],
     }) } },
   }
   const fetch = async (path, options) => {
-    if (path.endsWith('/health')) return Response.json({ ok: true })
+    if (path.endsWith('/health')) return Response.json({ ok: true, panelRequired })
     if (path.endsWith('/call')) {
+      lifecycle.push('call')
       assert.equal(JSON.parse(options.body).sessionId, 'A')
       return Response.json({ id: 'test-id', floating: true })
     }
@@ -75,20 +81,38 @@ function fixture() {
   const plugin = registered.factory(name => { assert.equal(name, 'react'); return react })
   assert.deepEqual(plugin.inject, ['slots', 'sessions'])
   plugin.apply({
-    get: () => ({ pendingInteractions: {
+    get: name => name === 'uiWorkspace' ? { openSession: id => lifecycle.push('open-' + id) } : { pendingInteractions: {
       getSnapshot: () => pending, subscribe(fn) { update = fn; return () => { update = null } },
-    } }),
+    } },
     slots: {
       inject: (_, run) => run(),
       register({ name }, render) { slots[name] = render },
     },
-    sessions: { binding: id => id === 'A' ? binding : undefined },
+    sessions: {
+      list: { getSnapshot: () => ({ byId }), subscribe },
+      retain(id, options) {
+        assert.notEqual(options.connection, false)
+        lifecycle.push('retain-' + id)
+        return { release() { lifecycle.push('release-' + id) } }
+      },
+      binding: id => id === 'A' ? binding : undefined,
+    },
     effect(fn) { cleanup = fn() },
   })
-  const phone = () => slots['conversation.input.right']({ sessionId: 'A' })
+  const phone = (sessionId = 'A') => slots['conversation.input.right']({ sessionId })
   const bar = (sessionId = 'A') => slots['conversation.input.overlay']({ sessionId })
   return {
-    actions, state, playback, phone, bar, cleanup, slots, panel, debug: sandbox.__DSH_VOICE__,
+    actions, state, playback, phone, bar, cleanup, slots, panel, lifecycle, debug: sandbox.__DSH_VOICE__,
+    switchPage() {
+      // 模拟 React 将旧页面的电话按钮卸载，执行它注册的全部清理函数。
+      const effects = []
+      react.useEffect = fn => effects.push(fn())
+      phone()
+      for (const dispose of effects) dispose?.()
+      react.useEffect = () => {}
+      return phone('B')
+    },
+    change(title) { byId.A.title = title; listeners.forEach(fn => fn()) },
     approval(on) { if (on) pending.set('A', {}); else pending.delete('A'); update() },
     replace() { binding = { session: { ...session } } },
     async start() {
@@ -104,6 +128,51 @@ function fixture() {
     say(text, definite = true) { this.emit({ type: 'transcript', text, definite }) },
   }
 }
+
+test('切到 B 后仍向 A 提交和播报，浮窗标题同步，返回和挂断均指向 A', async () => {
+  const ui = fixture()
+  await ui.start()
+  const other = ui.switchPage()
+  assert.match(other.props.title, /返回语音对话/)
+  assert.equal(ui.bar('B'), null)
+  ui.change('新的对话标题')
+  assert.equal(ui.panel.at(-1).title, '新的对话标题')
+  ui.say('继续操作')
+  await tick()
+  assert.deepEqual(ui.actions, [['queue', '继续操作']])
+  ui.emit({ type: 'result', reason: 'completed', text: '已完成', turn: 1 })
+  ui.emit({ type: 'panel', action: 'return' })
+  await tick()
+  assert.equal(ui.playback.length, 2)
+  assert.deepEqual(ui.lifecycle, ['retain-A', 'call', 'open-A'])
+  ui.emit({ type: 'panel', action: 'hangup' })
+  await tick()
+  assert.deepEqual(ui.playback.slice(2), ['stop', 'stop'])
+  assert.equal(ui.debug.summary().state, 'idle')
+  assert.doesNotMatch(JSON.stringify(ui.debug.log()), /新的对话标题/)
+  ui.cleanup()
+  assert.deepEqual(ui.lifecycle.slice(3), ['mic-stop', 'release-A'])
+})
+
+test('原对话被删除时不等下一句就释放麦克风和会话', async () => {
+  const ui = fixture()
+  await ui.start()
+  ui.switchPage()
+  ui.state.removed = true
+  ui.change('')
+  assert.deepEqual(ui.lifecycle.slice(-2), ['mic-stop', 'release-A'])
+  assert.equal(ui.phone('B').props.title, '开始语音通话')
+  ui.cleanup()
+})
+
+test('旧 Host 不能保证浮窗常驻时，拒绝开始通话', async () => {
+  const ui = fixture({ panelRequired: false })
+  ui.phone().props.onClick()
+  await tick()
+  assert.equal(ui.debug.summary().state, 'error')
+  assert.deepEqual(ui.lifecycle, ['retain-A', 'release-A'])
+  ui.cleanup()
+})
 
 test('电话按钮和通话条只服务开麦时的会话，挂断后不再接收旧字幕', async () => {
   const ui = fixture()
@@ -231,6 +300,7 @@ test('侧栏设置能从共用切换到独立密钥并保存，提交后清空�
   elements()
   await tick()
   assert.equal(keys().length, 1)
+  assert.equal(elements().filter(n => n.props?.type === 'checkbox').length, 1)
   elements().find(n => n.props?.type === 'checkbox').props.onChange({ target: { checked: false } })
   assert.equal(keys().length, 2)
   keys().forEach((n, i) => n.props.onChange({ target: { value: 'fixture' + i } }))

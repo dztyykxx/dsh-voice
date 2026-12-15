@@ -4,6 +4,12 @@
   "private": true,
   "type": "module",
   "description": "Real-time voice conversation plugin for DeepSeek Harness: Doubao streaming ASR/TTS with barge-in.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dztyykxx/dsh-voice.git"
+  },
+  "homepage": "https://github.com/dztyykxx/dsh-voice#readme",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

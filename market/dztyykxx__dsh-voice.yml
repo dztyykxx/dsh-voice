@@ -1,0 +1,6 @@
+url: https://github.com/dztyykxx/dsh-voice
+name: dztyykxx/dsh-voice
+category: voice
+description:
+  en: Real-time voice conversation for DeepSeek Harness with Doubao streaming ASR/TTS, same-session computer control, and a macOS call window.
+  zh: DeepSeek Harness 实时语音插件：豆包流式 ASR/TTS、同会话电脑操作与 macOS 桌面通话窗。

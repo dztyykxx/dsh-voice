@@ -1,0 +1,14 @@
+node_modules/
+.pnpm-store/
+.DS_Store
+*.log
+tmp/
+dist/
+*.tgz
+probe/results/
+probe/fixtures/*.aiff
+probe/fixtures/*.wav
+probe/fixtures/*.pcm
+bench/results/
+.env
+.env.local

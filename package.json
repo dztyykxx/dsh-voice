@@ -1,0 +1,46 @@
+{
+  "name": "@local/dsh-voice",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Real-time voice conversation plugin for DeepSeek Harness: Doubao streaming ASR/TTS with barge-in.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "src",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs/DETAIL.md",
+    "docs/DOUBAO.md",
+    "docs/panel.png",
+    "icon.svg"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-0 <0.3.0-0 || >=0.3.0-rc.2 <0.4.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "test": "node --test test/unit/*.test.mjs",
+    "test:assemble": "node scripts/run-harness.mjs --test test/assemble/plugin.test.mjs",
+    "test:all": "node scripts/check.mjs && node --test test/unit/*.test.mjs && node scripts/run-harness.mjs --test test/assemble/plugin.test.mjs",
+    "env": "node scripts/run-harness.mjs scripts/env-check.mjs"
+  }
+}

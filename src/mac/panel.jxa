@@ -1,0 +1,90 @@
+// macOS 自带 JXA 直接调用 AppKit。辅助进程只接收显示内容，不能读取 DSH 的会话和密钥。
+ObjC.import('AppKit')
+ObjC.import('stdlib')
+const app = $.NSApplication.sharedApplication
+app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+const frame = $.NSScreen.mainScreen.visibleFrame
+const width = 440, height = 100
+const rect = $.NSMakeRect(frame.origin.x + (frame.size.width - width) / 2, frame.origin.y + 42, width, height)
+const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer(
+  rect, $.NSWindowStyleMaskNonactivatingPanel, $.NSBackingStoreBuffered, false)
+panel.level = $.NSFloatingWindowLevel
+panel.collectionBehavior = $.NSWindowCollectionBehaviorCanJoinAllSpaces | $.NSWindowCollectionBehaviorFullScreenAuxiliary
+panel.hidesOnDeactivate = false
+panel.movableByWindowBackground = true
+panel.opaque = false
+panel.backgroundColor = $.NSColor.clearColor
+panel.hasShadow = true
+const root = panel.contentView
+root.wantsLayer = true
+root.layer.cornerRadius = 18
+root.layer.masksToBounds = true
+function color(r, g, b) { return $.NSColor.colorWithSRGBRedGreenBlueAlpha(r, g, b, 1) }
+root.layer.backgroundColor = color(0.105, 0.118, 0.15).CGColor
+
+function label(x, y, w, h, size, tint) {
+  const field = $.NSTextField.labelWithString('')
+  field.frame = $.NSMakeRect(x, y, w, h)
+  field.font = $.NSFont.systemFontOfSize(size)
+  field.textColor = tint
+  field.cell.lineBreakMode = $.NSLineBreakByTruncatingTail
+  root.addSubview(field)
+  return field
+}
+const status = label(18, 58, 134, 21, 13, color(0.43, 0.92, 0.76))
+const caption = label(18, 17, width - 36, 25, 15, $.NSColor.whiteColor)
+const stdin = $.NSFileHandle.fileHandleWithStandardInput
+const stdout = $.NSFileHandle.fileHandleWithStandardOutput
+function send(action) {
+  stdout.writeData($(action + '\n').dataUsingEncoding($.NSUTF8StringEncoding))
+}
+
+// 在主事件循环等管道可读，避免阻塞窗口拖动。按行接收 Base64 以兼容中文跨包传输。
+let pending = ''
+function readUpdates() {
+  const bytes = stdin.availableData
+  if (Number(bytes.length) === 0) return $.exit(0)
+  pending += ObjC.unwrap($.NSString.alloc.initWithDataEncoding(bytes, $.NSUTF8StringEncoding))
+  const lines = pending.split('\n')
+  pending = lines.pop()
+  for (const line of lines) {
+    if (!line) continue
+    const data = $.NSData.alloc.initWithBase64EncodedStringOptions($(line), 0)
+    const value = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)))
+    status.stringValue = '●  ' + value.state
+    caption.stringValue = value.caption
+    mute.title = value.muted ? '取消静音' : '静音'
+  }
+  stdin.waitForDataInBackgroundAndNotify
+}
+ObjC.registerSubclass({
+  name: 'DSHVoiceControls', superclass: 'NSObject',
+  methods: {
+    'receive:': { types: ['void', ['id']], implementation: readUpdates },
+    'press:': { types: ['void', ['id']], implementation: function(sender) {
+      send(['mute', 'cancel', 'hangup'][sender.tag])
+    } },
+  },
+})
+const buttons = $.DSHVoiceControls.alloc.init
+function button(title, x, w, tag) {
+  const view = $.NSButton.buttonWithTitleTargetAction(title, buttons, 'press:')
+  view.frame = $.NSMakeRect(x, 51, w, 32)
+  view.bezelStyle = $.NSBezelStyleRounded
+  view.tag = tag
+  view.font = $.NSFont.systemFontOfSize(12)
+  root.addSubview(view)
+  return view
+}
+root.appearance = $.NSAppearance.appearanceNamed($.NSAppearanceNameDarkAqua)
+const mute = button('静音', 155, 84, 0)
+button('停止任务', 247, 92, 1)
+button('挂断', 347, 77, 2)
+status.stringValue = '●  语音通话'
+caption.stringValue = '正在连接麦克风…'
+$.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(
+  buttons, 'receive:', $.NSFileHandleDataAvailableNotification, stdin)
+stdin.waitForDataInBackgroundAndNotify
+panel.orderFrontRegardless
+send('ready')
+app.run

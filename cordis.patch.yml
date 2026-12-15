@@ -1,0 +1,14 @@
+# dsh-voice bundle patch.
+#
+# One row mounts both halves of the plugin: the Host module (`index.js`) and the
+# browser module (`./client`, declared under `dsh.client` in package.json).
+# Do not add a second row for the Client half.
+#
+# Config here is the row's default; a user's profile patch overrides the whole
+# `config` object by id, not field by field, so keep defaults complete.
+- insert:
+    - id: dsh-voice
+      name: '@local/dsh-voice'
+      config:
+        # 密钥只由 Host 读取，模型、音色与资源 ID 的配置见 .env.example。
+        credentialsEnv: DOUBAO_API_KEY

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Voice call",
+    "description": "Talk to the agent with the microphone: streaming speech recognition, spoken replies, and barge-in.",
+    "detail": "docs/DETAIL.md"
+  }
+}

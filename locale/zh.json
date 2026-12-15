@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "语音通话",
+    "description": "用麦克风与 agent 对话：流式语音识别、语音回复，可随时打断。",
+    "detail": "docs/DETAIL.md"
+  }
+}
